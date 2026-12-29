@@ -1,0 +1,629 @@
+diff --git a/build_files/build_environment/cmake/check_software.cmake b/build_files/build_environment/cmake/check_software.cmake
+index fbccf106..12817fe0 100644
+--- a/build_files/build_environment/cmake/check_software.cmake
++++ b/build_files/build_environment/cmake/check_software.cmake
+@@ -40,12 +40,24 @@ if(UNIX)
+ 
+   if(APPLE)
+     # Homebrew has different default locations for ARM and Intel macOS.
+-    if("${CMAKE_HOST_SYSTEM_PROCESSOR}" STREQUAL "arm64")
+-      set(HOMEBREW_LOCATION "/opt/homebrew")
+-    else()
+-      set(HOMEBREW_LOCATION "/usr/local")
++    #
++    # Detect the prefix that actually exists rather than deriving it from the
++    # architecture. When building x86_64 on an Apple Silicon host (under
++    # Rosetta) the host processor reports x86_64, but Homebrew still lives in
++    # the arm64 prefix, so an architecture-based guess picks the wrong path.
++    #
++    # HOMEBREW_PREFIX is reused by the dependencies that need a modern bison
++    # and flex (see osl.cmake and ispc.cmake).
++    if(NOT DEFINED HOMEBREW_PREFIX)
++      foreach(_hb_candidate "/opt/homebrew" "/usr/local")
++        if(EXISTS "${_hb_candidate}/opt/bison/bin/bison")
++          set(HOMEBREW_PREFIX "${_hb_candidate}" CACHE PATH "Homebrew install prefix")
++          break()
++        endif()
++      endforeach()
++      unset(_hb_candidate)
+     endif()
+-    if(NOT EXISTS "${HOMEBREW_LOCATION}/opt/bison/bin/bison")
++    if(NOT DEFINED HOMEBREW_PREFIX)
+       string(APPEND _software_missing " bison")
+     endif()
+   endif()
+diff --git a/build_files/build_environment/cmake/ispc.cmake b/build_files/build_environment/cmake/ispc.cmake
+index c93b22ae..3d6f20e8 100644
+--- a/build_files/build_environment/cmake/ispc.cmake
++++ b/build_files/build_environment/cmake/ispc.cmake
+@@ -18,19 +18,21 @@ if(WIN32)
+ elseif(APPLE)
+   # Use bison and flex installed via Homebrew.
+   # The ones that come with Xcode toolset are too old.
++  # Take bison/flex from the Homebrew prefix detected on the host
++  # (see check_software.cmake); ARM_ENABLED still follows the target arch.
++  # BLENDER_PLATFORM_ARM is left undefined rather than set to OFF for
++  # non-ARM targets, so spell the value out to avoid passing an empty flag.
+   if(BLENDER_PLATFORM_ARM)
+-    set(ISPC_EXTRA_ARGS_APPLE
+-      -DBISON_EXECUTABLE=/opt/homebrew/opt/bison/bin/bison
+-      -DFLEX_EXECUTABLE=/opt/homebrew/opt/flex/bin/flex
+-      -DARM_ENABLED=On
+-    )
++    set(_ispc_arm_enabled On)
+   else()
+-    set(ISPC_EXTRA_ARGS_APPLE
+-      -DBISON_EXECUTABLE=/usr/local/opt/bison/bin/bison
+-      -DFLEX_EXECUTABLE=/usr/local/opt/flex/bin/flex
+-      -DARM_ENABLED=Off
+-    )
++    set(_ispc_arm_enabled Off)
+   endif()
++  set(ISPC_EXTRA_ARGS_APPLE
++    -DBISON_EXECUTABLE=${HOMEBREW_PREFIX}/opt/bison/bin/bison
++    -DFLEX_EXECUTABLE=${HOMEBREW_PREFIX}/opt/flex/bin/flex
++    -DARM_ENABLED=${_ispc_arm_enabled}
++  )
++  unset(_ispc_arm_enabled)
+ elseif(UNIX)
+   set(ISPC_EXTRA_ARGS_UNIX
+     -DCMAKE_C_COMPILER=gcc
+diff --git a/build_files/build_environment/cmake/openimagedenoise.cmake b/build_files/build_environment/cmake/openimagedenoise.cmake
+index dae0d0a9..a4b890e5 100644
+--- a/build_files/build_environment/cmake/openimagedenoise.cmake
++++ b/build_files/build_environment/cmake/openimagedenoise.cmake
+@@ -11,10 +11,29 @@ set(OIDN_EXTRA_ARGS
+   -DPython_EXECUTABLE=${PYTHON_BINARY}
+ )
+ if(APPLE)
+-  set(OIDN_EXTRA_ARGS
+-    ${OIDN_EXTRA_ARGS}
+-    -DOIDN_DEVICE_METAL=ON
+-  )
++  # OIDN's Metal device targets "Apple silicon GPUs (M1 and newer)" only -- an
++  # Intel Mac's AMD or Intel GPU is not on its supported list, so the backend
++  # could never be instantiated at runtime there. Building it anyway hard-
++  # requires the Metal shader compiler, which is a separate Xcode component and
++  # is absent under Command Line Tools, taking the whole dependency build down:
++  #
++  #   xcrun: error: unable to find utility "metal"
++  #   make[5]: *** [.../OpenImageDenoise_device_metal.dir/metal_kernels.air] Error 72
++  #
++  # So enable Metal only on Apple Silicon. OIDN_DEVICE_CPU defaults to ON, but
++  # set it explicitly on the x86_64 path so the intent is visible: CPU is the
++  # only denoising device an Intel Mac can use.
++  if(BLENDER_PLATFORM_ARM)
++    set(OIDN_EXTRA_ARGS
++      ${OIDN_EXTRA_ARGS}
++      -DOIDN_DEVICE_METAL=ON
++    )
++  else()
++    set(OIDN_EXTRA_ARGS
++      ${OIDN_EXTRA_ARGS}
++      -DOIDN_DEVICE_CPU=ON
++    )
++  endif()
+ else()
+   set(OIDN_EXTRA_ARGS
+     ${OIDN_EXTRA_ARGS}
+diff --git a/build_files/build_environment/cmake/openimageio.cmake b/build_files/build_environment/cmake/openimageio.cmake
+index 3fc97e19..1cbf711c 100644
+--- a/build_files/build_environment/cmake/openimageio.cmake
++++ b/build_files/build_environment/cmake/openimageio.cmake
+@@ -107,6 +107,30 @@ set(OPENIMAGEIO_EXTRA_ARGS
+   -DLibheif_DIR=${LIBDIR}/libheif/lib/cmake/libheif
+ )
+ 
++if(APPLE)
++  # CMAKE_FIND_FRAMEWORK defaults to FIRST on macOS, so find_package() prefers
++  # anything under /Library/Frameworks over the locations pinned above. ZLIB,
++  # PNG and TIFF survive that because they are pinned by explicit
++  # _LIBRARY/_INCLUDE_DIR; JPEG is only hinted at via JPEG_ROOT, so a stray
++  # framework outranks it. A Mono installation resolves JPEG_INCLUDE_DIR to
++  # /Library/Frameworks/Mono.framework/Headers, and that directory also ships a
++  # libtiff 4.0.9 tiffio.h. It reaches the compiler as -isystem ahead of our
++  # libtiff 4.7.1 and shadows it, so the pinned TIFF is defeated by the
++  # unpinned JPEG:
++  #
++  #   tiffoutput.cpp:1288:10: error: no matching function for call to
++  #                                  'TIFFWriteCustomDirectory'
++  #   Mono.framework/Headers/tiffio.h:413:12: note: candidate not viable: no
++  #                                  known conversion from 'uint64_t *' to 'uint64 *'
++  #
++  # The dependency stack is meant to be self-contained, so make framework
++  # search a last resort rather than the first one.
++  set(OPENIMAGEIO_EXTRA_ARGS
++    ${OPENIMAGEIO_EXTRA_ARGS}
++    -DCMAKE_FIND_FRAMEWORK=LAST
++  )
++endif()
++
+ if(WIN32)
+   # We don't want the SOABI tags in the final filename since it gets the debug
+   # tags wrong and the final .pyd won't be found by python, pybind11 will try to
+diff --git a/build_files/build_environment/cmake/osl.cmake b/build_files/build_environment/cmake/osl.cmake
+index c70d78e1..f37e68e7 100644
+--- a/build_files/build_environment/cmake/osl.cmake
++++ b/build_files/build_environment/cmake/osl.cmake
+@@ -17,11 +17,10 @@ else()
+ 
+   if(APPLE)
+     # Explicitly specify Homebrew path, so we don't use the old system one.
+-    if(BLENDER_PLATFORM_ARM)
+-      set(OSL_FLEX_BISON -DBISON_EXECUTABLE=/opt/homebrew/opt/bison/bin/bison)
+-    else()
+-      set(OSL_FLEX_BISON -DBISON_EXECUTABLE=/usr/local/opt/bison/bin/bison)
+-    endif()
++    # HOMEBREW_PREFIX is detected in check_software.cmake from the prefix that
++    # exists on the host, which is not necessarily the target architecture's
++    # default (e.g. building x86_64 on an Apple Silicon host).
++    set(OSL_FLEX_BISON -DBISON_EXECUTABLE=${HOMEBREW_PREFIX}/opt/bison/bin/bison)
+   else()
+     set(OSL_FLEX_BISON "")
+   endif()
+diff --git a/build_files/build_environment/cmake/zstandard.cmake b/build_files/build_environment/cmake/zstandard.cmake
+index ad757015..06376d44 100644
+--- a/build_files/build_environment/cmake/zstandard.cmake
++++ b/build_files/build_environment/cmake/zstandard.cmake
+@@ -42,4 +42,15 @@ add_dependencies(
+   external_zstandard
+   external_python
+   external_zstd
++  # zstandard's setup.py does `from packaging.version import Version` at import
++  # time, and `packaging` is installed by external_python_site_packages, not by
++  # external_python. With only external_python declared, a parallel build can
++  # run zstandard's build step while pip is still populating site-packages:
++  #
++  #   ModuleNotFoundError: No module named 'packaging'
++  #
++  # numpy and cython are held out of the pip install for the same
++  # reproducibility reason noted above, and both already declare this edge.
++  # zstandard was the one that did not.
++  external_python_site_packages
+ )
+diff --git a/build_files/build_environment/patches/ispc.diff b/build_files/build_environment/patches/ispc.diff
+index d576aba6..6127475c 100644
+--- a/build_files/build_environment/patches/ispc.diff
++++ b/build_files/build_environment/patches/ispc.diff
+@@ -10,3 +10,21 @@ diff -Naur ispc-1.28.0/cmake/GenerateBuiltins.cmake external_ispc/cmake/Generate
+          DEPENDS ${input}
+          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+          )
++diff -Naur ispc-1.28.0/src/util.cpp external_ispc/src/util.cpp
++--- ispc-1.28.0/src/util.cpp
+++++ external_ispc/src/util.cpp
++@@ -49,7 +49,13 @@
++ // system libc++.1.dylib. The symbol is there for macOS 13 Ventura and later, but not macOS 12 and earlier.
++ // See #3071 for more details.
++ void std::__libcpp_verbose_abort(char const *format, ...)
++-#if ISPC_LLVM_VERSION >= ISPC_LLVM_20_0
+++// Whether libc++ declares this function noexcept depends on the libc++ being
+++// compiled against, not on the LLVM version ispc is built with. Gating on
+++// ISPC_LLVM_VERSION mismatches the declaration whenever the two disagree, such
+++// as building against LLVM 20 with the libc++ from an older Xcode:
+++//   error: exception specification in declaration does not match previous
+++//   declaration
+++#if _LIBCPP_VERSION >= 200000
++     noexcept
++ #endif
++ {
+diff --git a/build_files/build_environment/patches/x265_apple.diff b/build_files/build_environment/patches/x265_apple.diff
+index acba101e..39180374 100644
+--- a/build_files/build_environment/patches/x265_apple.diff
++++ b/build_files/build_environment/patches/x265_apple.diff
+@@ -6,7 +6,7 @@ index ab5ddfe..50e9a05 100755
+    endif()
+  endif(ARM64)
+  
+-+if(APPLE)
+++if(APPLE AND ARM64)
+ +  list(APPEND ASM_FLAGS -isysroot ${CMAKE_OSX_SYSROOT} -mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET})
+ +endif()
+ +
+diff --git a/intern/cycles/blender/addon/properties.py b/intern/cycles/blender/addon/properties.py
+index 1d140a11..3dc7fe92 100644
+--- a/intern/cycles/blender/addon/properties.py
++++ b/intern/cycles/blender/addon/properties.py
+@@ -2037,7 +2037,7 @@ class CyclesPreferences(bpy.types.AddonPreferences):
+                     col.label(text=rpt_("  - oneAPI Level-Zero Loader"), icon='BLANK1', translate=False)
+             elif device_type == 'METAL':
+                 mac_version = "13.0"
+-                col.label(text=rpt_("Requires Apple Silicon with macOS %s or newer") % mac_version,
++                col.label(text=rpt_("Requires Apple Silicon or compatible AMD Metal (Mac2, Tier 2) with macOS %s or newer") % mac_version,
+                           icon='BLANK1', translate=False)
+             return
+ 
+diff --git a/intern/cycles/blender/device.cpp b/intern/cycles/blender/device.cpp
+index 7148d007..224f8c77 100644
+--- a/intern/cycles/blender/device.cpp
++++ b/intern/cycles/blender/device.cpp
+@@ -47,7 +47,7 @@ static void adjust_device_info_from_preferences(DeviceInfo &info, blender::Point
+     if (use_metalrt == METALRT_OFF) {
+       info.use_hardware_raytracing = false;
+     }
+-    else if (use_metalrt == METALRT_ON) {
++    else if (use_metalrt == METALRT_ON && !info.is_amd_metal) {
+       info.use_hardware_raytracing = true;
+     }
+   }
+diff --git a/intern/cycles/blender/sync.cpp b/intern/cycles/blender/sync.cpp
+index 1bd30c73..09fdd9e7 100644
+--- a/intern/cycles/blender/sync.cpp
++++ b/intern/cycles/blender/sync.cpp
+@@ -423,7 +423,8 @@ void BlenderSync::sync_integrator(blender::ViewLayer &b_view_layer,
+     integrator->set_motion_blur(view_layer.use_motion_blur);
+   }
+ 
+-  const bool use_light_tree = get_boolean(cscene, "use_light_tree");
++  const bool use_light_tree = scene->device->info.has_light_tree &&
++                              get_boolean(cscene, "use_light_tree");
+   integrator->set_use_light_tree(use_light_tree);
+   integrator->set_light_sampling_threshold(get_float(cscene, "light_sampling_threshold"));
+ 
+diff --git a/intern/cycles/device/device.cpp b/intern/cycles/device/device.cpp
+index 6e6d9313..768af4a4 100644
+--- a/intern/cycles/device/device.cpp
++++ b/intern/cycles/device/device.cpp
+@@ -508,6 +508,7 @@ DeviceInfo Device::get_multi_device(const vector<DeviceInfo> &subdevices,
+ 
+     /* Accumulate device info. */
+     info.has_nanovdb &= device.has_nanovdb;
++    info.has_light_tree &= device.has_light_tree;
+     info.has_mnee_ &= device.has_mnee_;
+     info.has_osl &= device.has_osl;
+     info.has_guiding &= device.has_guiding;
+diff --git a/intern/cycles/device/device.h b/intern/cycles/device/device.h
+index 863e98e7..715e5bd0 100644
+--- a/intern/cycles/device/device.h
++++ b/intern/cycles/device/device.h
+@@ -85,6 +85,8 @@ class DeviceInfo {
+   int num = 0;
+   bool display_device = false;          /* GPU is used as a display device. */
+   bool has_nanovdb = false;             /* Support NanoVDB volumes. */
++  bool has_light_tree = true;
++  bool is_amd_metal = false;
+   bool has_mnee_ = true;                /* Support MNEE. */
+   bool has_osl = false;                 /* Support Open Shading Language. */
+   bool has_guiding = false;             /* Support path guiding. */
+diff --git a/intern/cycles/device/metal/device.mm b/intern/cycles/device/metal/device.mm
+index 531599e3..2bc8dbbd 100644
+--- a/intern/cycles/device/metal/device.mm
++++ b/intern/cycles/device/metal/device.mm
+@@ -77,17 +77,20 @@ void device_metal_info(vector<DeviceInfo> &devices)
+ #  endif
+ 
+     info.has_nanovdb = true;
+-    info.has_mnee_ = true;
++    const bool amd = MetalInfo::is_amd(device);
++    info.is_amd_metal = amd;
++    info.has_mnee_ = !amd;
++    info.has_light_tree = !amd;
+     info.use_hardware_raytracing = false;
+ 
+     /* MetalRT now uses features exposed in Xcode versions corresponding to macOS 14+, so don't
+      * expose it in builds from older Xcode versions. */
+ #  if defined(MAC_OS_VERSION_14_0)
+     if (@available(macos 14.0, *)) {
+-      info.use_hardware_raytracing = device.supportsRaytracing;
++      info.use_hardware_raytracing = !amd && device.supportsRaytracing;
+ 
+       /* Use hardware raytracing for faster rendering on architectures that support it. */
+-      info.use_metalrt_by_default = device.supportsRaytracing &&
++      info.use_metalrt_by_default = info.use_hardware_raytracing &&
+                                     (MetalInfo::get_apple_gpu_architecture(device) >= APPLE_M3);
+     }
+ #  endif
+diff --git a/intern/cycles/device/metal/device_impl.h b/intern/cycles/device/metal/device_impl.h
+index b5b54a05..7784a5c8 100644
+--- a/intern/cycles/device/metal/device_impl.h
++++ b/intern/cycles/device/metal/device_impl.h
+@@ -22,6 +22,7 @@ class DeviceQueue;
+ 
+ class MetalDevice : public Device {
+  public:
++  bool amd_gpu = false;
+   id<MTLDevice> mtlDevice = nil;
+   id<MTLLibrary> mtlLibrary[PSO_NUM] = {nil};
+   id<MTLCommandQueue> mtlComputeCommandQueue = nil;
+diff --git a/intern/cycles/device/metal/device_impl.mm b/intern/cycles/device/metal/device_impl.mm
+index 5ca84622..61475fb4 100644
+--- a/intern/cycles/device/metal/device_impl.mm
++++ b/intern/cycles/device/metal/device_impl.mm
+@@ -93,13 +93,17 @@ MetalDevice::MetalDevice(const DeviceInfo &info, Stats &stats, Profiler &profile
+       [mtlDevice setShouldMaximizeConcurrentCompilation:YES];
+     }
+ 
+-    max_threads_per_threadgroup = 512;
++    amd_gpu = MetalInfo::is_amd(mtlDevice);
++    max_threads_per_threadgroup = amd_gpu ? 128 : 512;
+ 
+     use_metalrt = info.use_hardware_raytracing;
+     if (const char *metalrt = getenv("CYCLES_METALRT")) {
+       use_metalrt = (atoi(metalrt) != 0);
+     }
+ 
++    if (amd_gpu) {
++      use_metalrt = false; /* Traverse BVH2 in compute shaders, including on RDNA2. */
++    }
+     if (const char *str = getenv("CYCLES_METALRT_EXTENDED_LIMITS")) {
+       use_metalrt_extended_limits = (atoi(str) != 0);
+     }
+@@ -156,6 +160,9 @@ MetalDevice::MetalDevice(const DeviceInfo &info, Stats &stats, Profiler &profile
+     if (auto *envstr = getenv("CYCLES_METAL_SPECIALIZATION_LEVEL")) {
+       kernel_specialization_level = (MetalPipelineType)atoi(envstr);
+     }
++    if (amd_gpu) {
++      kernel_specialization_level = PSO_GENERIC;
++    }
+     metal_printf("kernel_specialization_level = %s",
+                  kernel_type_as_string(
+                      (MetalPipelineType)min((int)kernel_specialization_level, (int)PSO_NUM - 1)));
+@@ -171,7 +178,7 @@ MetalDevice::MetalDevice(const DeviceInfo &info, Stats &stats, Profiler &profile
+ 
+ #  if defined(MAC_OS_VERSION_15_0)
+     if (@available(macos 15.0, *)) {
+-      if (DebugFlags().metal.use_residency_sets_if_available) {
++      if (!amd_gpu && DebugFlags().metal.use_residency_sets_if_available) {
+         /* Use a residency set to declare all rendering resources up front, avoiding
+          * the overhead of per-encoder useResource calls on every dispatch. */
+         MTLResidencySetDescriptor *residency_set_desc = [[MTLResidencySetDescriptor alloc] init];
+@@ -327,12 +334,12 @@ bool MetalDevice::check_peer_access(Device * /*peer_device*/)
+ 
+ bool MetalDevice::use_adaptive_compilation()
+ {
+-  return DebugFlags().metal.adaptive_compile;
++  return !amd_gpu && DebugFlags().metal.adaptive_compile;
+ }
+ 
+ bool MetalDevice::use_local_atomic_sort() const
+ {
+-  return DebugFlags().metal.use_local_atomic_sort;
++  return !amd_gpu && DebugFlags().metal.use_local_atomic_sort;
+ }
+ 
+ string MetalDevice::preprocess_source(MetalPipelineType pso_type,
+@@ -358,10 +365,14 @@ string MetalDevice::preprocess_source(MetalPipelineType pso_type,
+   global_defines += "#define WITH_CYCLES_DEBUG\n";
+ #  endif
+ 
+-  global_defines += "#define __KERNEL_METAL_APPLE__\n";
+-  if (@available(macos 14.0, *)) {
+-    /* Use Program Scope Global Built-ins, when available. */
+-    global_defines += "#define __METAL_GLOBAL_BUILTINS__\n";
++  if (amd_gpu) {
++    global_defines += "#define __KERNEL_METAL_AMD__\n";
++  }
++  else {
++    global_defines += "#define __KERNEL_METAL_APPLE__\n";
++    if (@available(macos 14.0, *)) {
++      global_defines += "#define __METAL_GLOBAL_BUILTINS__\n";
++    }
+   }
+ #  ifdef WITH_NANOVDB
+   /* Compiling in NanoVDB results in a marginal drop in render performance,
+@@ -1173,7 +1184,7 @@ void MetalDevice::image_alloc(device_image &mem)
+                                                                height:mem.data_height
+                                                             mipmapped:NO];
+ 
+-      desc.storageMode = MTLStorageModeShared;
++      desc.storageMode = amd_gpu ? MTLStorageModeManaged : MTLStorageModeShared;
+       desc.usage = MTLTextureUsageShaderRead;
+ 
+       /* Disallow lossless texture compression. Path-tracing texture access patterns are very
+@@ -1282,7 +1293,7 @@ bool MetalDevice::should_use_graphics_interop(const GraphicsInteropDevice &inter
+                                               const bool /*log*/)
+ {
+   /* Always supported with unified memory. */
+-  return interop_device.type == GraphicsInteropDevice::METAL;
++  return !amd_gpu && interop_device.type == GraphicsInteropDevice::METAL;
+ }
+ 
+ void *MetalDevice::get_native_buffer(device_ptr ptr)
+diff --git a/intern/cycles/device/metal/kernel.mm b/intern/cycles/device/metal/kernel.mm
+index 9ae58d2b..2cd6f64a 100644
+--- a/intern/cycles/device/metal/kernel.mm
++++ b/intern/cycles/device/metal/kernel.mm
+@@ -43,6 +43,10 @@ const char *kernel_type_as_string(MetalPipelineType pso_type)
+ struct ShaderCache {
+   ShaderCache(id<MTLDevice> _mtlDevice) : mtlDevice(_mtlDevice)
+   {
++    /* Leave tuning entries at zero to use the compiled pipeline's execution width. */
++    if (MetalInfo::is_amd(mtlDevice)) {
++      return;
++    }
+     /* Initialize occupancy tuning LUT. */
+ 
+     // TODO: Look into tuning for DEVICE_KERNEL_INTEGRATOR_INTERSECT_DEDICATED_LIGHT and
+diff --git a/intern/cycles/device/metal/queue.mm b/intern/cycles/device/metal/queue.mm
+index 5f6852ef..e3a900e2 100644
+--- a/intern/cycles/device/metal/queue.mm
++++ b/intern/cycles/device/metal/queue.mm
+@@ -266,6 +266,12 @@ MetalDeviceQueue::~MetalDeviceQueue()
+ ConcurrentStatesParams MetalDeviceQueue::concurrent_states_params() const
+ {
+   ConcurrentStatesParams params;
++  if (metal_device_->amd_gpu) {
++    params.baseline = 262144;
++    params.max = 1048576;
++    params.reserve_percent = 25;
++    return params;
++  }
+   params.baseline = 4194304;
+ 
+   /* Increasing the state count doesn't notably benefit M1-family systems. */
+@@ -289,6 +295,9 @@ void MetalDeviceQueue::get_memory_info(size_t &total, size_t &free) const
+ 
+ int MetalDeviceQueue::num_sort_partitions(int max_num_paths, uint max_scene_shaders) const
+ {
++  if (metal_device_->amd_gpu) {
++    return 1;
++  }
+   int sort_partition_elements = MetalInfo::optimal_sort_partition_elements();
+   /* Sort partitioning becomes less effective when more shaders are in the wavefront. In lieu of
+    * a more sophisticated heuristic we simply disable sort partitioning if the shader count is
+@@ -575,6 +584,11 @@ bool MetalDeviceQueue::enqueue(DeviceKernel kernel,
+       if (!str.empty()) {
+         metal_device_->set_error(str);
+       }
++      else if (kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST && work_size > 0 &&
++               getenv("CYCLES_AMD_VERIFY") && MetalInfo::is_amd(command_buffer.device))
++      {
++        fprintf(stderr, "AMD_INTERSECT_OK %s\n", command_buffer.device.name.UTF8String);
++      }
+     }];
+ 
+     if (verbose_tracing_ || is_capturing_) {
+@@ -653,18 +667,25 @@ bool MetalDeviceQueue::synchronize()
+     if (mtlCommandBuffer_) {
+       scoped_timer timer;
+ 
+-      uint64_t shared_event_id_ = this->shared_event_id_++;
+-
+-      __block dispatch_semaphore_t block_sema = wait_semaphore_;
+-      [shared_event_ notifyListener:shared_event_listener_
+-                            atValue:shared_event_id_
+-                              block:^(id<MTLSharedEvent> /*sharedEvent*/, uint64_t /*value*/) {
+-                                dispatch_semaphore_signal(block_sema);
+-                              }];
+-
+-      [mtlCommandBuffer_ encodeSignalEvent:shared_event_ value:shared_event_id_];
+-      [mtlCommandBuffer_ commit];
+-      dispatch_semaphore_wait(wait_semaphore_, DISPATCH_TIME_FOREVER);
++      if (metal_device_->amd_gpu) {
++        /* A failed command buffer may never signal its shared event. */
++        [mtlCommandBuffer_ commit];
++        [mtlCommandBuffer_ waitUntilCompleted];
++      }
++      else {
++        uint64_t shared_event_id_ = this->shared_event_id_++;
++
++        __block dispatch_semaphore_t block_sema = wait_semaphore_;
++        [shared_event_ notifyListener:shared_event_listener_
++                              atValue:shared_event_id_
++                                block:^(id<MTLSharedEvent> /*sharedEvent*/, uint64_t /*value*/) {
++                                  dispatch_semaphore_signal(block_sema);
++                                }];
++
++        [mtlCommandBuffer_ encodeSignalEvent:shared_event_ value:shared_event_id_];
++        [mtlCommandBuffer_ commit];
++        dispatch_semaphore_wait(wait_semaphore_, DISPATCH_TIME_FOREVER);
++      }
+ 
+       [mtlCommandBuffer_ release];
+ 
+diff --git a/intern/cycles/device/metal/util.h b/intern/cycles/device/metal/util.h
+index ea02cfa9..e45eb7bb 100644
+--- a/intern/cycles/device/metal/util.h
++++ b/intern/cycles/device/metal/util.h
+@@ -31,6 +31,7 @@ enum AppleGPUArchitecture {
+ 
+ /* Contains static Metal helper functions. */
+ struct MetalInfo {
++  static bool is_amd(id<MTLDevice> device);
+   static const vector<id<MTLDevice>> &get_usable_devices();
+   static int get_apple_gpu_core_count(id<MTLDevice> device);
+   static AppleGPUArchitecture get_apple_gpu_architecture(id<MTLDevice> device);
+diff --git a/intern/cycles/device/metal/util.mm b/intern/cycles/device/metal/util.mm
+index 9134220b..c3b7be86 100644
+--- a/intern/cycles/device/metal/util.mm
++++ b/intern/cycles/device/metal/util.mm
+@@ -11,12 +11,18 @@
+ 
+ CCL_NAMESPACE_BEGIN
+ 
++bool MetalInfo::is_amd(id<MTLDevice> device)
++{
++  return [device.name localizedCaseInsensitiveContainsString:@"AMD"] ||
++         [device.name localizedCaseInsensitiveContainsString:@"Radeon"];
++}
++
+ string MetalInfo::get_device_name(id<MTLDevice> device)
+ {
+   string device_name = [device.name UTF8String];
+ 
+   /* Append the GPU core count so we can distinguish between GPU variants in benchmarks. */
+-  int gpu_core_count = get_apple_gpu_core_count(device);
++  int gpu_core_count = is_amd(device) ? 0 : get_apple_gpu_core_count(device);
+   device_name += string_printf(gpu_core_count ? " (GPU - %d cores)" : " (GPU)", gpu_core_count);
+ 
+   return device_name;
+@@ -91,6 +97,16 @@ const vector<id<MTLDevice>> &MetalInfo::get_usable_devices()
+          * just in case it ever changes. */
+         usable = [device hasUnifiedMemory];
+       }
++      else if (is_amd(device)) {
++        /* Direct resource IDs and GPU addresses require Tier 2 argument buffers. */
++        usable = [device supportsFamily:MTLGPUFamilyMac2] &&
++                 device.argumentBuffersSupport == MTLArgumentBuffersTier2 &&
++                 !getenv("CYCLES_DISABLE_AMD_METAL");
++        if (!usable) {
++          LOG_INFO << "Skipping AMD device " << device_name
++                   << " (requires Mac2, Tier 2 argument buffers and AMD Metal enabled)";
++        }
++      }
+     }
+ 
+     if (usable) {
+diff --git a/intern/cycles/kernel/features.h b/intern/cycles/kernel/features.h
+index 8d4cf08d..cb65fd5b 100644
+--- a/intern/cycles/kernel/features.h
++++ b/intern/cycles/kernel/features.h
+@@ -221,6 +221,11 @@ CCL_NAMESPACE_BEGIN
+ #  define __KERNEL_DEBUG_NAN__
+ #endif
+ 
++#ifdef __KERNEL_METAL_AMD__
++#  undef __MNEE__
++#  undef __LIGHT_TREE__
++#endif
++
+ /* Features that enable others */
+ 
+ #if defined(__SUBSURFACE__) || defined(__SHADER_RAYTRACE__)
+diff --git a/source/blender/draw/engines/eevee/eevee_pipeline.cc b/source/blender/draw/engines/eevee/eevee_pipeline.cc
+index b0c31a64..7048e104 100644
+--- a/source/blender/draw/engines/eevee/eevee_pipeline.cc
++++ b/source/blender/draw/engines/eevee/eevee_pipeline.cc
+@@ -12,6 +12,8 @@
+ 
+ #include "BLI_bounds.hh"
+ #include "GPU_capabilities.hh"
++#include "GPU_context.hh"
++#include "GPU_platform.hh"
+ 
+ #include "eevee_instance.hh"
+ #include "eevee_pipeline.hh"
+@@ -856,6 +858,10 @@ void DeferredLayer::end_sync(bool is_first_pass,
+   {
+     RenderBuffersInfoData &rbuf_data = inst_.render_buffers.data;
+ 
++    /* Adapted from lastowl/intel-blender-5 patch 0009. On AMD Metal the classification
++     * stencil may stay empty. Evaluate unmasked using closure counts from the GBuffer. */
++    const bool amd_metal = GPU_type_matches(GPU_DEVICE_ATI, GPU_OS_MAC, GPU_DRIVER_ANY) &&
++                           GPU_backend_get_type() == GPU_BACKEND_METAL;
+     /* Add the stencil classification step at the end of the GBuffer pass. */
+     {
+       gpu::Shader *sh = inst_.shaders.static_shader_get(
+@@ -931,7 +937,8 @@ void DeferredLayer::end_sync(bool is_first_pass,
+         /* Use depth test to reject background pixels which have not been stencil cleared. */
+         /* WORKAROUND: Avoid rasterizer discard by enabling stencil write, but the shaders actually
+          * use no fragment output. */
+-        sub.state_set(DRW_STATE_WRITE_STENCIL | DRW_STATE_STENCIL_EQUAL | DRW_STATE_DEPTH_LESS);
++        sub.state_set(DRW_STATE_WRITE_STENCIL | DRW_STATE_DEPTH_LESS |
++                      (amd_metal ? DRW_STATE_STENCIL_ALWAYS : DRW_STATE_STENCIL_EQUAL));
+         sub.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
+         sub.bind_image(RBUFS_COLOR_SLOT, &inst_.render_buffers.rp_color_tx);
+         sub.bind_image(RBUFS_VALUE_SLOT, &inst_.render_buffers.rp_value_tx);
+@@ -1018,7 +1025,11 @@ void DeferredLayer::end_sync(bool is_first_pass,
+                                 EEVEE_DENOISING_PASS_USE_ALBEDO_ROUGHNESS_WEIGHTING) != 0);
+       pass.shader_set(sh);
+       /* Use stencil test to reject pixels not written by this layer. */
+-      pass.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_BLEND_ADD_FULL | DRW_STATE_STENCIL_NEQUAL);
++      DRWState combine_state = DRW_STATE_WRITE_COLOR | DRW_STATE_BLEND_ADD_FULL;
++      if (!amd_metal) {
++        combine_state |= DRW_STATE_STENCIL_NEQUAL;
++      }
++      pass.state_set(combine_state);
+       /* Render where stencil is not 0. */
+       pass.state_stencil(0x0u, 0x0u, uint8_t(StencilBits::HEADER_BITS));
+       pass.bind_texture("direct_radiance_txs", &direct_radiance_txs_);

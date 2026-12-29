@@ -1,0 +1,27 @@
+name: Blender 5.3.1 Intel AMD
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/intel53.yml', 'intel53/**']
+permissions:
+  contents: read
+jobs:
+  dmg:
+    runs-on: macos-15-intel
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: intel53
+      - name: Fetch Blender, apply port and build x86_64
+        shell: bash
+        run: bash intel53/ci.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Blender-5.3.1-Intel-AMD-experimental
+          path: out/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
