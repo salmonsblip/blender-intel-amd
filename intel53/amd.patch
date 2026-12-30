@@ -627,3 +627,17 @@ index b0c31a64..7048e104 100644
        /* Render where stencil is not 0. */
        pass.state_stencil(0x0u, 0x0u, uint8_t(StencilBits::HEADER_BITS));
        pass.bind_texture("direct_radiance_txs", &direct_radiance_txs_);
+diff --git a/intern/cycles/kernel/integrator/shade_volume.h b/intern/cycles/kernel/integrator/shade_volume.h
+--- a/intern/cycles/kernel/integrator/shade_volume.h
++++ b/intern/cycles/kernel/integrator/shade_volume.h
+@@ -886,9 +886,8 @@
+
+   /* Extra fields for path guiding and denoising. */
+   PackedSpectrum emission;
+-#  ifdef __DENOISING_FEATURES__
++  /* Homogeneous volume channel sampling also needs albedo without denoising. */
+   PackedSpectrum albedo;
+-#  endif
+
+   /* The distance between the current and the last sample position. */
+   float dt;
