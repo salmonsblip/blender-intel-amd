@@ -372,7 +372,7 @@ index 5ca84622..61475fb4 100644
  bool MetalDevice::use_adaptive_compilation()
  {
 -  return DebugFlags().metal.adaptive_compile;
-+  return !amd_gpu && DebugFlags().metal.adaptive_compile;
++  return amd_gpu || DebugFlags().metal.adaptive_compile;
  }
  
  bool MetalDevice::use_local_atomic_sort() const

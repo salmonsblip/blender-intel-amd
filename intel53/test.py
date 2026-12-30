@@ -1,5 +1,6 @@
 """Run with factory startup in a separate Blender process. No preferences are saved."""
 import os
+import time
 from pathlib import Path
 import bpy
 import numpy as np
@@ -43,8 +44,10 @@ cube.data.materials.append(mat)
 def render(device):
     s.cycles.device = device
     s.render.filepath = str(out / (device + ".png"))
+    start = time.perf_counter()
     if "FINISHED" not in bpy.ops.render.render(write_still=True):
         raise RuntimeError(device + " render failed")
+    print("RENDER_TIME", device, f"{time.perf_counter() - start:.3f}", "seconds", flush=True)
     image = bpy.data.images.load(s.render.filepath, check_existing=False)
     rgb = np.array(image.pixels[:]).reshape(128, 128, 4)[:, :, :3]
     if not np.isfinite(rgb).all() or rgb.std() < 0.01:
