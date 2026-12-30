@@ -18,6 +18,16 @@ jobs:
       - name: Fetch Blender, apply port and build x86_64
         shell: bash
         run: bash intel53/ci.sh
+      - name: Preserve app for diagnosis if post-build checks fail
+        if: failure() && hashFiles('build/bin/Blender.app/Contents/MacOS/Blender') != ''
+        run: ditto -c -k --keepParent build/bin/Blender.app diagnostic-app.zip
+      - uses: actions/upload-artifact@v4
+        if: failure() && hashFiles('diagnostic-app.zip') != ''
+        with:
+          name: diagnostic-only-unverified-app
+          path: diagnostic-app.zip
+          retention-days: 2
+          compression-level: 0
       - uses: actions/upload-artifact@v4
         with:
           name: Blender-5.3.1-Intel-AMD-experimental

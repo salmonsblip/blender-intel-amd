@@ -29,7 +29,7 @@ done
 cmake --build build --parallel 4 --target install
 app="$PWD/build/bin/Blender.app"
 exe="$app/Contents/MacOS/Blender"
-lipo -verify_arch x86_64 "$exe"
+lipo -archs "$exe" | grep -Fx x86_64
 "$exe" --version | grep -F 'Blender 5.3.1'
 "$exe" -b --factory-startup --python-exit-code 5 --python-expr 'import bpy,_cycles; assert bpy.app.version == (5,3,1); print(_cycles.get_device_types())'
 mkdir stage out
