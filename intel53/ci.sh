@@ -36,7 +36,14 @@ mkdir stage out
 ditto "$app" stage/Blender.app
 ln -s /Applications stage/Applications
 dmg=Blender-5.3.1-Intel-AMD-experimental.dmg
-hdiutil create -srcfolder stage -format UDZO -volname 'Blender Intel AMD' "out/$dmg"
+# DiskImages can transiently return Resource busy after a long build.
+for attempt in 1 2 3; do
+  if hdiutil create -ov -srcfolder stage -format UDZO -volname 'Blender Intel AMD' "out/$dmg"; then
+    break
+  fi
+  [[ "$attempt" -lt 3 ]] || exit 1
+  sleep 5
+done
 hdiutil verify "out/$dmg"
 cp README.md intel53/{test.py,verify.command,amd.patch,GPL-license.txt,Apache2-license.txt} out/
 (cd out && shasum -a 256 "$dmg" > SHA256.txt)
